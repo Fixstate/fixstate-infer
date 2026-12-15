@@ -18,10 +18,18 @@ conv history — independent of sequence length.
 cargo build --release
 ./target/release/fixstate-infer info --model <path.hlgbin>
 ./target/release/fixstate-infer generate --model <path.hlgbin> --prompt-ids 10,25,100 --max-new 32
+./target/release/fixstate-infer generate --model <path.hlgbin> --prompt-ids 10,25,100 --max-new 32 --temperature 0.8 --seed 42
 ```
 
 `generate` prints the full sequence (prompt + generated ids) as a JSON array.
-Legacy FreqLM JSON exports are also accepted by `generate`.
+Sampling is off by default: `--temperature 0` (the default) and `--top-k 1`
+decode greedily, exactly as before. With `--temperature > 0`, tokens are
+sampled with top-k (`--top-k`, `0` = off) and nucleus/top-p (`--top-p`,
+`1.0` = off) truncation; `--seed` makes a sampled run reproducible (same
+seed → same tokens). Library equivalents: `lm::SamplingParams`,
+`HLGLM::generate_sampled`, `lm::sample_next_token`, backed by the
+dependency-free `lm::SplitMix64` RNG.
+Legacy FreqLM JSON exports are also accepted by `generate` (greedy only).
 
 ## Library
 

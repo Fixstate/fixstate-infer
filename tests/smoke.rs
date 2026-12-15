@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use fixstate_infer::binfmt::{self, QuantTensor};
-use fixstate_infer::lm::{checkpoint_info, HLGLM};
+use fixstate_infer::lm::{checkpoint_info, sample_next_token, SamplingParams, SplitMix64, HLGLM};
 use fixstate_infer::model::WeightMap;
 use fixstate_infer::{wy_chunked, wy_scan, Shape};
 
@@ -186,6 +186,157 @@ fn hlgbin_round_trip_and_header_info() {
     assert_eq!(lm.generate(&[1, 2, 3], 3).len(), 6);
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn splitmix64_is_deterministic() {
+    let mut a = SplitMix64::new(42);
+    let mut b = SplitMix64::new(42);
+    let seq_a: Vec<u64> = (0..8).map(|_| a.next_u64()).collect();
+    let seq_b: Vec<u64> = (0..8).map(|_| b.next_u64()).collect();
+    assert_eq!(seq_a, seq_b, "same seed must give the same sequence");
+
+    let mut c = SplitMix64::new(43);
+    let seq_c: Vec<u64> = (0..8).map(|_| c.next_u64()).collect();
+    assert_ne!(seq_a, seq_c, "different seeds must give different sequences");
+
+    let mut r = SplitMix64::new(7);
+    for _ in 0..1000 {
+        let u = r.next_f32();
+        assert!((0.0..1.0).contains(&u), "next_f32 out of [0,1): {u}");
+    }
+}
+
+#[test]
+fn sampling_greedy_matches_generate() {
+    let lm = HLGLM::from_weights(&hlglm_map(), 4);
+    let prompt = [10usize, 25, 3];
+    let greedy = lm.generate(&prompt, 8);
+    assert_eq!(greedy.len(), prompt.len() + 8);
+
+    // Default / explicit greedy params, and temperature 0 with any seed.
+    assert_eq!(greedy, lm.generate_sampled(&prompt, 8, &SamplingParams::default()));
+    assert_eq!(greedy, lm.generate_sampled(&prompt, 8, &SamplingParams::greedy()));
+    let temp_zero = SamplingParams {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        seed: 123,
+    };
+    assert!(temp_zero.is_greedy());
+    assert_eq!(greedy, lm.generate_sampled(&prompt, 8, &temp_zero));
+}
+
+#[test]
+fn sampling_top_k_one_matches_greedy() {
+    let lm = HLGLM::from_weights(&hlglm_map(), 4);
+    let prompt = [10usize, 25, 3];
+    let greedy = lm.generate(&prompt, 8);
+    for temperature in [0.8f32, 2.0] {
+        let params = SamplingParams {
+            temperature,
+            top_k: 1,
+            top_p: 0.9,
+            seed: 42,
+        };
+        assert!(params.is_greedy());
+        assert_eq!(greedy, lm.generate_sampled(&prompt, 8, &params));
+    }
+}
+
+#[test]
+fn sampling_is_deterministic_for_fixed_seed() {
+    let lm = HLGLM::from_weights(&hlglm_map(), 4);
+    let prompt = [10usize, 25, 3];
+    let params = SamplingParams {
+        temperature: 0.8,
+        top_k: 0,
+        top_p: 1.0,
+        seed: 42,
+    };
+    let a = lm.generate_sampled(&prompt, 16, &params);
+    let b = lm.generate_sampled(&prompt, 16, &params);
+    assert_eq!(a, b, "same seed must reproduce the same sampled tokens");
+    assert_eq!(a.len(), prompt.len() + 16);
+    assert_eq!(&a[..prompt.len()], &prompt);
+    assert!(a.iter().all(|&id| id < VOCAB));
+}
+
+#[test]
+fn sampling_temperature_and_top_p_stay_in_vocab() {
+    let lm = HLGLM::from_weights(&hlglm_map(), 4);
+    let prompt = [10usize, 25, 3];
+    let cases = [
+        SamplingParams {
+            temperature: 0.8,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 42,
+        },
+        SamplingParams {
+            temperature: 2.0,
+            top_k: 10,
+            top_p: 0.9,
+            seed: 1,
+        },
+        SamplingParams {
+            temperature: 0.5,
+            top_k: 5,
+            top_p: 0.5,
+            seed: 7,
+        },
+        SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 0.95,
+            seed: 99,
+        },
+    ];
+    for params in cases {
+        let out = lm.generate_sampled(&prompt, 12, &params);
+        assert_eq!(out.len(), prompt.len() + 12, "params {params:?}");
+        assert_eq!(&out[..prompt.len()], &prompt, "params {params:?}");
+        assert!(
+            out.iter().all(|&id| id < VOCAB),
+            "sampled id out of vocab for {params:?}: {out:?}"
+        );
+        // Each sampled run is also reproducible.
+        assert_eq!(out, lm.generate_sampled(&prompt, 12, &params));
+    }
+}
+
+#[test]
+fn sample_next_token_greedy_picks_argmax_and_sampled_is_deterministic() {
+    let logits = [0.1f32, 2.0, -1.0, 0.5];
+    let mut rng = SplitMix64::new(42);
+    assert_eq!(
+        sample_next_token(&logits, &SamplingParams::default(), &mut rng),
+        1
+    );
+    let top_k_one = SamplingParams {
+        temperature: 0.8,
+        top_k: 1,
+        top_p: 1.0,
+        seed: 42,
+    };
+    assert_eq!(sample_next_token(&logits, &top_k_one, &mut rng), 1);
+
+    let sampled = SamplingParams {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 0.9,
+        seed: 42,
+    };
+    let mut r1 = SplitMix64::new(42);
+    let mut r2 = SplitMix64::new(42);
+    let draws1: Vec<usize> = (0..32)
+        .map(|_| sample_next_token(&logits, &sampled, &mut r1))
+        .collect();
+    let draws2: Vec<usize> = (0..32)
+        .map(|_| sample_next_token(&logits, &sampled, &mut r2))
+        .collect();
+    assert_eq!(draws1, draws2);
+    assert!(draws1.iter().all(|&id| id < logits.len()));
 }
 
 #[test]

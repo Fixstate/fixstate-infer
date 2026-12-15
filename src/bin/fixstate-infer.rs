@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! fixstate-infer info --model <path.hlgbin> [--json]
-//! fixstate-infer generate --model <path.hlgbin> --prompt-ids 10,25,100 [--max-new 32] [--chunk-size N]
+//! fixstate-infer generate --model <path.hlgbin> --prompt-ids 10,25,100 [--max-new 32] [--chunk-size N] [--temperature T --top-k K --top-p P --seed S]
 //! ```
 //!
 //! `generate` prints the full token sequence (prompt + generated) as a JSON
@@ -16,7 +16,7 @@ use std::process::exit;
 
 use fixstate_infer::binfmt;
 use fixstate_infer::freq_lm::FreqLM;
-use fixstate_infer::lm::{checkpoint_info, HLGLM};
+use fixstate_infer::lm::{checkpoint_info, SamplingParams, HLGLM};
 
 fn get<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     // Supports both `--name value` and `--name=value`.
@@ -65,7 +65,7 @@ fn main() {
 
 fn print_usage() {
     eprintln!(
-        "usage:\n  fixstate-infer info --model <path.hlgbin> [--json]\n  fixstate-infer generate --model <path.hlgbin> --prompt-ids 10,25,100 [--max-new 32] [--chunk-size N]"
+        "usage:\n  fixstate-infer info --model <path.hlgbin> [--json]\n  fixstate-infer generate --model <path.hlgbin> --prompt-ids 10,25,100 [--max-new 32] [--chunk-size N] [--temperature T --top-k K --top-p P --seed S]"
     );
 }
 
@@ -150,12 +150,46 @@ fn parse_prompt_ids(args: &[String]) -> Vec<usize> {
     ids
 }
 
+fn parse_sampling_params(args: &[String]) -> SamplingParams {
+    // Defaults are greedy and reproduce the original output exactly:
+    // temperature 0, top-k 0 (disabled), top-p 1.0 (disabled), seed 0.
+    let mut params = SamplingParams::default();
+    if let Some(raw) = get(args, "--temperature") {
+        params.temperature = raw.parse::<f32>().unwrap_or_else(|_| {
+            fail(&format!("invalid --temperature {raw:?} (expected a number >= 0)"), 2)
+        });
+        if !params.temperature.is_finite() || params.temperature < 0.0 {
+            fail(&format!("invalid --temperature {raw:?} (expected a number >= 0)"), 2);
+        }
+    }
+    if let Some(raw) = get(args, "--top-k") {
+        params.top_k = raw.parse::<usize>().unwrap_or_else(|_| {
+            fail(&format!("invalid --top-k {raw:?} (expected an integer >= 0)"), 2)
+        });
+    }
+    if let Some(raw) = get(args, "--top-p") {
+        params.top_p = raw.parse::<f32>().unwrap_or_else(|_| {
+            fail(&format!("invalid --top-p {raw:?} (expected a number in (0, 1])"), 2)
+        });
+        if !params.top_p.is_finite() || params.top_p <= 0.0 || params.top_p > 1.0 {
+            fail(&format!("invalid --top-p {raw:?} (expected a number in (0, 1])"), 2);
+        }
+    }
+    if let Some(raw) = get(args, "--seed") {
+        params.seed = raw.parse::<u64>().unwrap_or_else(|_| {
+            fail(&format!("invalid --seed {raw:?} (expected an integer >= 0)"), 2)
+        });
+    }
+    params
+}
+
 fn run_generate(args: &[String]) {
     let model_path = required_model(args);
     let prompt_ids = parse_prompt_ids(args);
     let max_new: usize = get(args, "--max-new")
         .and_then(|s| s.parse().ok())
         .unwrap_or(32);
+    let sampling = parse_sampling_params(args);
 
     let out: Vec<usize> = if is_hlgbin(model_path) {
         let (mut lm, _meta) = HLGLM::load_hlgbin_with_meta(model_path).unwrap_or_else(|e| {
@@ -180,8 +214,14 @@ fn run_generate(args: &[String]) {
                 );
             }
         }
-        lm.generate(&prompt_ids, max_new)
+        lm.generate_sampled(&prompt_ids, max_new, &sampling)
     } else {
+        if !sampling.is_greedy() {
+            fail(
+                "sampling (--temperature/--top-k/--top-p) is only supported for .hlgbin models, not legacy FreqLM JSON exports",
+                2,
+            );
+        }
         // Legacy FreqLM JSON export (original `hlg lm` behaviour).
         let text = fs::read_to_string(model_path).unwrap_or_else(|e| {
             fail(&format!("cannot read {model_path}: {e}"), 1)

@@ -100,6 +100,46 @@ impl HLGLM {
         ids
     }
 
+    /// Sampled generation, incremental: same state-carrying path as
+    /// [`Self::generate`], with [`sample_next_token`] replacing argmax.
+    ///
+    /// When `params` is greedy (temperature == 0 / non-positive, or
+    /// top-k == 1) this delegates to [`Self::generate`], so greedy output
+    /// is bit-identical to before. Otherwise a fresh RNG is seeded from
+    /// `params.seed` on every call, so a fixed seed reproduces the same
+    /// sequence.
+    ///
+    /// Returns the full sequence: prompt followed by `max_new_tokens` tokens.
+    pub fn generate_sampled(
+        &self,
+        prompt_ids: &[usize],
+        max_new_tokens: usize,
+        params: &SamplingParams,
+    ) -> Vec<usize> {
+        if params.is_greedy() {
+            return self.generate(prompt_ids, max_new_tokens);
+        }
+        let mut ids = prompt_ids.to_vec();
+        if max_new_tokens == 0 || ids.is_empty() {
+            return ids;
+        }
+        let mut rng = SplitMix64::new(params.seed);
+        let (logits, mut states) = self.forward(&ids, 1, ids.len(), None);
+        let mut next = sample_next_token(
+            &logits[(ids.len() - 1) * self.vocab..ids.len() * self.vocab],
+            params,
+            &mut rng,
+        );
+        ids.push(next);
+        for _ in 1..max_new_tokens {
+            let (logits, st) = self.forward(&[next], 1, 1, Some(&states));
+            states = st;
+            next = sample_next_token(&logits[..self.vocab], params, &mut rng);
+            ids.push(next);
+        }
+        ids
+    }
+
     /// Forward-only logits, mirroring `TrainLM::forward_logits` in train.rs:
     /// `idx [B, T]` -> logits `[B*T, vocab]` (no state returned).
     pub fn forward_logits(&self, idx: &[usize], batch: usize, t: usize) -> Vec<f32> {
@@ -203,6 +243,151 @@ impl HLGLM {
         }
         ids
     }
+}
+
+/// Options for sampled generation (see [`HLGLM::generate_sampled`] and
+/// [`sample_next_token`]).
+///
+/// * `temperature`: logits are divided by this before the softmax.
+///   `0.0` (or any non-positive / non-finite value) means greedy decoding.
+/// * `top_k`: keep only the `top_k` highest-logit tokens before sampling;
+///   `0` disables truncation (whole vocabulary). `top_k == 1` is greedy.
+/// * `top_p`: nucleus-sampling threshold in `(0.0, 1.0]`; `>= 1.0` (or a
+///   non-positive / NaN value) disables nucleus truncation.
+/// * `seed`: seed for the per-call [`SplitMix64`] RNG. Ignored when greedy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub seed: u64,
+}
+
+impl Default for SamplingParams {
+    /// Greedy defaults: temperature 0, no top-k/top-p truncation, seed 0.
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 0,
+        }
+    }
+}
+
+impl SamplingParams {
+    /// Greedy parameters (identical to `Default`).
+    pub fn greedy() -> Self {
+        Self::default()
+    }
+
+    /// Whether these parameters decode greedily (argmax), i.e. sampling is
+    /// off: true when `temperature <= 0` (or non-finite) or `top_k == 1`.
+    pub fn is_greedy(&self) -> bool {
+        self.top_k == 1 || !self.temperature.is_finite() || self.temperature <= 0.0
+    }
+}
+
+/// Tiny deterministic PRNG (SplitMix64), implemented inline so sampling
+/// needs no extra dependencies.
+///
+/// `next_u64` is pure integer arithmetic, so the same seed yields the same
+/// sequence on every platform. Not suitable for cryptographic use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_4764_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Next float in `[0, 1)`, built from the top 24 bits of `next_u64`.
+    pub fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0 / 16_777_216.0)
+    }
+}
+
+/// Pick the next token from one position's `logits` (e.g. a row of
+/// [`HLGLM::forward_logits`]) according to `params`, drawing from `rng`.
+///
+/// Greedy parameters return the argmax without touching `rng`. Otherwise:
+/// keep the top-`top_k` tokens by logit, scale by temperature, take the
+/// softmax, truncate to the nucleus (`top_p`, at least the top token), and
+/// draw one token proportionally to the renormalized probabilities.
+pub fn sample_next_token(logits: &[f32], params: &SamplingParams, rng: &mut SplitMix64) -> usize {
+    use std::cmp::Ordering;
+    assert!(!logits.is_empty(), "logits must not be empty");
+    if params.is_greedy() {
+        return argmax(logits);
+    }
+    let vocab = logits.len();
+    let keep_k = if params.top_k == 0 {
+        vocab
+    } else {
+        params.top_k.min(vocab)
+    };
+    // Descending logit order; ascending index breaks ties deterministically.
+    let mut order: Vec<usize> = (0..vocab).collect();
+    order.sort_by(|&a, &b| {
+        logits[b]
+            .partial_cmp(&logits[a])
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    order.truncate(keep_k);
+
+    let scaled: Vec<f32> = order
+        .iter()
+        .map(|&i| logits[i] / params.temperature)
+        .collect();
+    let max = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<f32> = scaled.iter().map(|&v| (v - max).exp()).collect();
+    let total: f32 = probs.iter().sum();
+    if total <= 0.0 || !total.is_finite() {
+        return order[0];
+    }
+    for p in &mut probs {
+        *p /= total;
+    }
+
+    // Nucleus (top-p) truncation over the descending-probability prefix.
+    if params.top_p.is_finite() && params.top_p > 0.0 && params.top_p < 1.0 {
+        let mut cumulative = 0.0f32;
+        let mut keep = probs.len();
+        for (i, &p) in probs.iter().enumerate() {
+            cumulative += p;
+            if cumulative >= params.top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+        probs.truncate(keep);
+        order.truncate(keep);
+    }
+
+    let kept_total: f32 = probs.iter().sum();
+    if kept_total <= 0.0 || !kept_total.is_finite() {
+        return order[0];
+    }
+    let mut u = rng.next_f32() * kept_total;
+    for (i, &p) in probs.iter().enumerate() {
+        if u < p {
+            return order[i];
+        }
+        u -= p;
+    }
+    // Rounding can strand `u` past the last bucket; fall back to it.
+    order[order.len() - 1]
 }
 
 /// Architecture metadata derivable from a checkpoint header / weight map.
